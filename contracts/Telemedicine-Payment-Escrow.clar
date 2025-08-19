@@ -1,0 +1,184 @@
+(define-constant ERR-NOT-AUTHORIZED (err u401))
+(define-constant ERR-CONSULTATION-NOT-FOUND (err u404))
+(define-constant ERR-INVALID-AMOUNT (err u400))
+(define-constant ERR-CONSULTATION-COMPLETED (err u409))
+(define-constant ERR-CONSULTATION-EXPIRED (err u410))
+(define-constant ERR-INSUFFICIENT-FUNDS (err u402))
+(define-constant ERR-ALREADY-CONFIRMED (err u411))
+(define-constant ERR-TIMEOUT-NOT-REACHED (err u412))
+
+(define-constant CONTRACT-OWNER tx-sender)
+(define-constant CONSULTATION-TIMEOUT u144)
+
+(define-data-var next-consultation-id uint u1)
+
+(define-map consultations
+  { consultation-id: uint }
+  {
+    patient: principal,
+    doctor: principal,
+    amount: uint,
+    created-at: uint,
+    status: (string-ascii 20),
+    confirmed-at: (optional uint)
+  }
+)
+
+(define-map doctor-balances principal uint)
+
+(define-read-only (get-consultation (consultation-id uint))
+  (map-get? consultations { consultation-id: consultation-id })
+)
+
+(define-read-only (get-doctor-balance (doctor principal))
+  (default-to u0 (map-get? doctor-balances doctor))
+)
+
+(define-read-only (get-next-consultation-id)
+  (var-get next-consultation-id)
+)
+
+(define-read-only (is-consultation-expired (consultation-id uint))
+  (match (get-consultation consultation-id)
+    consultation-data
+      (let ((created-at (get created-at consultation-data)))
+        (> stacks-block-height (+ created-at CONSULTATION-TIMEOUT)))
+    false
+  )
+)
+
+(define-public (create-consultation (doctor principal) (amount uint))
+  (let
+    (
+      (consultation-id (var-get next-consultation-id))
+      (current-block stacks-block-height)
+    )
+    (asserts! (> amount u0) ERR-INVALID-AMOUNT)
+    (try! (stx-transfer? amount tx-sender (as-contract tx-sender)))
+    
+    (map-set consultations 
+      { consultation-id: consultation-id }
+      {
+        patient: tx-sender,
+        doctor: doctor,
+        amount: amount,
+        created-at: current-block,
+        status: "pending",
+        confirmed-at: none
+      }
+    )
+    
+    (var-set next-consultation-id (+ consultation-id u1))
+    (ok consultation-id)
+  )
+)
+
+(define-public (confirm-consultation (consultation-id uint))
+  (let
+    (
+      (consultation-data (unwrap! (get-consultation consultation-id) ERR-CONSULTATION-NOT-FOUND))
+      (doctor (get doctor consultation-data))
+      (amount (get amount consultation-data))
+      (status (get status consultation-data))
+      (current-block stacks-block-height)
+    )
+    (asserts! (is-eq tx-sender doctor) ERR-NOT-AUTHORIZED)
+    (asserts! (is-eq status "pending") ERR-CONSULTATION-COMPLETED)
+    (asserts! (not (is-consultation-expired consultation-id)) ERR-CONSULTATION-EXPIRED)
+    
+    (map-set consultations 
+      { consultation-id: consultation-id }
+      (merge consultation-data {
+        status: "completed",
+        confirmed-at: (some current-block)
+      })
+    )
+    
+    (map-set doctor-balances 
+      doctor 
+      (+ (get-doctor-balance doctor) amount)
+    )
+    
+    (ok true)
+  )
+)
+
+(define-public (withdraw-earnings)
+  (let
+    (
+      (balance (get-doctor-balance tx-sender))
+    )
+    (asserts! (> balance u0) ERR-INSUFFICIENT-FUNDS)
+    
+    (map-set doctor-balances tx-sender u0)
+    (try! (as-contract (stx-transfer? balance tx-sender tx-sender)))
+    
+    (ok balance)
+  )
+)
+
+(define-public (refund-consultation (consultation-id uint))
+  (let
+    (
+      (consultation-data (unwrap! (get-consultation consultation-id) ERR-CONSULTATION-NOT-FOUND))
+      (patient (get patient consultation-data))
+      (amount (get amount consultation-data))
+      (status (get status consultation-data))
+    )
+    (asserts! (or (is-eq tx-sender patient) (is-eq tx-sender CONTRACT-OWNER)) ERR-NOT-AUTHORIZED)
+    (asserts! (is-eq status "pending") ERR-CONSULTATION-COMPLETED)
+    (asserts! (is-consultation-expired consultation-id) ERR-TIMEOUT-NOT-REACHED)
+    
+    (map-set consultations 
+      { consultation-id: consultation-id }
+      (merge consultation-data { status: "refunded" })
+    )
+    
+    (try! (as-contract (stx-transfer? amount tx-sender patient)))
+    (ok true)
+  )
+)
+
+(define-public (cancel-consultation (consultation-id uint))
+  (let
+    (
+      (consultation-data (unwrap! (get-consultation consultation-id) ERR-CONSULTATION-NOT-FOUND))
+      (patient (get patient consultation-data))
+      (amount (get amount consultation-data))
+      (status (get status consultation-data))
+      (created-at (get created-at consultation-data))
+    )
+    (asserts! (is-eq tx-sender patient) ERR-NOT-AUTHORIZED)
+    (asserts! (is-eq status "pending") ERR-CONSULTATION-COMPLETED)
+    (asserts! (< (- stacks-block-height created-at) u10) ERR-TIMEOUT-NOT-REACHED)
+    
+    (map-set consultations 
+      { consultation-id: consultation-id }
+      (merge consultation-data { status: "cancelled" })
+    )
+    
+    (try! (as-contract (stx-transfer? amount tx-sender patient)))
+    (ok true)
+  )
+)
+
+(define-public (emergency-refund (consultation-id uint))
+  (let
+    (
+      (consultation-data (unwrap! (get-consultation consultation-id) ERR-CONSULTATION-NOT-FOUND))
+      (patient (get patient consultation-data))
+      (amount (get amount consultation-data))
+      (status (get status consultation-data))
+    )
+    (asserts! (is-eq tx-sender CONTRACT-OWNER) ERR-NOT-AUTHORIZED)
+    (asserts! (is-eq status "pending") ERR-CONSULTATION-COMPLETED)
+    
+    (map-set consultations 
+      { consultation-id: consultation-id }
+      (merge consultation-data { status: "emergency-refunded" })
+    )
+    
+    (try! (as-contract (stx-transfer? amount tx-sender patient)))
+    (ok true)
+  )
+)
