@@ -7,6 +7,10 @@
 (define-constant ERR-ALREADY-CONFIRMED (err u411))
 (define-constant ERR-TIMEOUT-NOT-REACHED (err u412))
 
+(define-constant ERR-INVALID-RATING (err u413))
+(define-constant ERR-ALREADY-RATED (err u414))
+(define-constant ERR-CANNOT-RATE-INCOMPLETE (err u415))
+
 (define-constant CONTRACT-OWNER tx-sender)
 (define-constant CONSULTATION-TIMEOUT u144)
 
@@ -182,3 +186,46 @@
     (ok true)
   )
 )
+
+
+(define-map doctor-ratings principal { total-rating: uint, consultation-count: uint })
+(define-map consultation-ratings { consultation-id: uint } { rating: uint, rated-by: principal })
+
+(define-read-only (get-doctor-reputation (doctor principal))
+  (match (map-get? doctor-ratings doctor)
+    rating-data
+      (let 
+        ((total-rating (get total-rating rating-data))
+         (count (get consultation-count rating-data)))
+        (if (> count u0)
+          (some { average-rating: (/ total-rating count), total-consultations: count })
+          none))
+    none))
+
+(define-read-only (get-consultation-rating (consultation-id uint))
+  (map-get? consultation-ratings { consultation-id: consultation-id }))
+
+(define-public (rate-consultation (consultation-id uint) (rating uint))
+  (let
+    ((consultation-data (unwrap! (get-consultation consultation-id) ERR-CONSULTATION-NOT-FOUND))
+     (patient (get patient consultation-data))
+     (doctor (get doctor consultation-data))
+     (status (get status consultation-data))
+     (current-doctor-rating (default-to { total-rating: u0, consultation-count: u0 } 
+                              (map-get? doctor-ratings doctor))))
+    
+    (asserts! (is-eq tx-sender patient) ERR-NOT-AUTHORIZED)
+    (asserts! (is-eq status "completed") ERR-CANNOT-RATE-INCOMPLETE)
+    (asserts! (and (>= rating u1) (<= rating u5)) ERR-INVALID-RATING)
+    (asserts! (is-none (get-consultation-rating consultation-id)) ERR-ALREADY-RATED)
+    
+    (map-set consultation-ratings 
+      { consultation-id: consultation-id }
+      { rating: rating, rated-by: patient })
+    
+    (map-set doctor-ratings 
+      doctor
+      { total-rating: (+ (get total-rating current-doctor-rating) rating),
+        consultation-count: (+ (get consultation-count current-doctor-rating) u1) })
+    
+    (ok true)))
