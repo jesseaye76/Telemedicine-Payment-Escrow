@@ -11,6 +11,12 @@
 (define-constant ERR-ALREADY-RATED (err u414))
 (define-constant ERR-CANNOT-RATE-INCOMPLETE (err u415))
 
+(define-constant ERR-DISPUTE-WINDOW-CLOSED (err u416))
+(define-constant ERR-DISPUTE-ALREADY-EXISTS (err u417))
+(define-constant ERR-DISPUTE-NOT-FOUND (err u418))
+
+(define-data-var dispute-grace-period uint u72)
+
 (define-constant CONTRACT-OWNER tx-sender)
 (define-constant CONSULTATION-TIMEOUT u144)
 
@@ -229,3 +235,95 @@
         consultation-count: (+ (get consultation-count current-doctor-rating) u1) })
     
     (ok true)))
+
+(define-map consultation-disputes 
+  { consultation-id: uint }
+  { 
+    raised-by: principal,
+    raised-at: uint,
+    reason: (string-ascii 100),
+    status: (string-ascii 20)
+  }
+)
+
+(define-map dispute-resolutions
+  { consultation-id: uint }
+  { 
+    resolved-at: uint,
+    refund-percentage: uint,
+    resolved-by: principal
+  }
+)
+
+(define-read-only (get-dispute-status (consultation-id uint))
+  (map-get? consultation-disputes { consultation-id: consultation-id })
+)
+
+(define-read-only (get-dispute-resolution (consultation-id uint))
+  (map-get? dispute-resolutions { consultation-id: consultation-id })
+)
+
+(define-public (raise-dispute (consultation-id uint) (reason (string-ascii 100)))
+  (let
+    (
+      (consultation-data (unwrap! (get-consultation consultation-id) ERR-CONSULTATION-NOT-FOUND))
+      (patient (get patient consultation-data))
+      (status (get status consultation-data))
+      (confirmed-at-opt (get confirmed-at consultation-data))
+      (confirmed-at (unwrap! confirmed-at-opt ERR-CANNOT-RATE-INCOMPLETE))
+      (current-block stacks-block-height)
+    )
+    (asserts! (is-eq tx-sender patient) ERR-NOT-AUTHORIZED)
+    (asserts! (is-eq status "completed") ERR-CANNOT-RATE-INCOMPLETE)
+    (asserts! (<= (- current-block confirmed-at) (var-get dispute-grace-period)) ERR-DISPUTE-WINDOW-CLOSED)
+    (asserts! (is-none (get-dispute-status consultation-id)) ERR-DISPUTE-ALREADY-EXISTS)
+    
+    (map-set consultation-disputes
+      { consultation-id: consultation-id }
+      {
+        raised-by: patient,
+        raised-at: current-block,
+        reason: reason,
+        status: "pending"
+      }
+    )
+    (ok true)
+  )
+)
+
+(define-public (resolve-dispute (consultation-id uint) (refund-percentage uint))
+  (let
+    (
+      (consultation-data (unwrap! (get-consultation consultation-id) ERR-CONSULTATION-NOT-FOUND))
+      (dispute-data (unwrap! (get-dispute-status consultation-id) ERR-DISPUTE-NOT-FOUND))
+      (patient (get patient consultation-data))
+      (doctor (get doctor consultation-data))
+      (amount (get amount consultation-data))
+      (dispute-status (get status dispute-data))
+      (refund-amount (/ (* amount refund-percentage) u100))
+      (doctor-amount (- amount refund-amount))
+    )
+    (asserts! (is-eq tx-sender CONTRACT-OWNER) ERR-NOT-AUTHORIZED)
+    (asserts! (is-eq dispute-status "pending") ERR-ALREADY-CONFIRMED)
+    (asserts! (<= refund-percentage u100) ERR-INVALID-AMOUNT)
+    
+    (map-set consultation-disputes
+      { consultation-id: consultation-id }
+      (merge dispute-data { status: "resolved" })
+    )
+    
+    (map-set dispute-resolutions
+      { consultation-id: consultation-id }
+      {
+        resolved-at: stacks-block-height,
+        refund-percentage: refund-percentage,
+        resolved-by: tx-sender
+      }
+    )
+    
+    (map-set doctor-balances doctor (- (get-doctor-balance doctor) refund-amount))
+    (try! (as-contract (stx-transfer? refund-amount tx-sender patient)))
+    
+    (ok { refund-amount: refund-amount, doctor-amount: doctor-amount })
+  )
+)
