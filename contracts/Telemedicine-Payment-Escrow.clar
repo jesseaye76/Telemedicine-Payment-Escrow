@@ -20,6 +20,11 @@
 (define-constant CONTRACT-OWNER tx-sender)
 (define-constant CONSULTATION-TIMEOUT u144)
 
+
+(define-constant ERR-ALREADY-VERIFIED (err u419))
+(define-constant ERR-VERIFICATION-NOT-REQUIRED (err u420))
+(define-constant ERR-PENDING-VERIFICATION (err u421))
+
 (define-data-var next-consultation-id uint u1)
 
 (define-map consultations
@@ -325,5 +330,103 @@
     (try! (as-contract (stx-transfer? refund-amount tx-sender patient)))
     
     (ok { refund-amount: refund-amount, doctor-amount: doctor-amount })
+  )
+)
+
+(define-map consultation-verifiers 
+  { consultation-id: uint }
+  { verifier: principal, requires-verification: bool }
+)
+
+(define-map verification-approvals
+  { consultation-id: uint }
+  { 
+    patient-approved: bool,
+    verifier-approved: bool,
+    patient-approved-at: (optional uint),
+    verifier-approved-at: (optional uint)
+  }
+)
+
+(define-read-only (get-verifier-info (consultation-id uint))
+  (map-get? consultation-verifiers { consultation-id: consultation-id })
+)
+
+(define-read-only (get-approval-status (consultation-id uint))
+  (map-get? verification-approvals { consultation-id: consultation-id })
+)
+
+(define-read-only (is-fully-approved (consultation-id uint))
+  (match (get-approval-status consultation-id)
+    approval-data
+      (and (get patient-approved approval-data)
+           (get verifier-approved approval-data))
+    false
+  )
+)
+
+(define-public (set-consultation-verifier (consultation-id uint) (verifier principal))
+  (let
+    ((consultation-data (unwrap! (get-consultation consultation-id) ERR-CONSULTATION-NOT-FOUND))
+     (patient (get patient consultation-data))
+     (status (get status consultation-data)))
+    
+    (asserts! (is-eq tx-sender patient) ERR-NOT-AUTHORIZED)
+    (asserts! (is-eq status "pending") ERR-CONSULTATION-COMPLETED)
+    (asserts! (is-none (get-verifier-info consultation-id)) ERR-ALREADY-VERIFIED)
+    
+    (map-set consultation-verifiers
+      { consultation-id: consultation-id }
+      { verifier: verifier, requires-verification: true }
+    )
+    
+    (map-set verification-approvals
+      { consultation-id: consultation-id }
+      { 
+        patient-approved: false,
+        verifier-approved: false,
+        patient-approved-at: none,
+        verifier-approved-at: none
+      }
+    )
+    (ok true)
+  )
+)
+
+(define-public (approve-consultation-payment (consultation-id uint))
+  (let
+    ((consultation-data (unwrap! (get-consultation consultation-id) ERR-CONSULTATION-NOT-FOUND))
+     (verifier-info (unwrap! (get-verifier-info consultation-id) ERR-VERIFICATION-NOT-REQUIRED))
+     (approval-data (unwrap! (get-approval-status consultation-id) ERR-VERIFICATION-NOT-REQUIRED))
+     (patient (get patient consultation-data))
+     (verifier (get verifier verifier-info))
+     (status (get status consultation-data)))
+    
+    (asserts! (is-eq status "completed") ERR-CANNOT-RATE-INCOMPLETE)
+    (asserts! (or (is-eq tx-sender patient) (is-eq tx-sender verifier)) ERR-NOT-AUTHORIZED)
+    
+    (if (is-eq tx-sender patient)
+      (begin
+        (asserts! (not (get patient-approved approval-data)) ERR-ALREADY-VERIFIED)
+        (map-set verification-approvals
+          { consultation-id: consultation-id }
+          (merge approval-data { 
+            patient-approved: true,
+            patient-approved-at: (some stacks-block-height)
+          })
+        )
+      )
+      (begin
+        (asserts! (not (get verifier-approved approval-data)) ERR-ALREADY-VERIFIED)
+        (map-set verification-approvals
+          { consultation-id: consultation-id }
+          (merge approval-data { 
+            verifier-approved: true,
+            verifier-approved-at: (some stacks-block-height)
+          })
+        )
+      )
+    )
+    (ok true)
   )
 )
